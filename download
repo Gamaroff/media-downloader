@@ -1,0 +1,475 @@
+#!/usr/bin/env bash
+# =============================================================================
+# download — Smart media downloader for YouTube, X/Twitter, and 1000+ sites.
+#
+# Wraps yt-dlp to provide a friendly interface with:
+#   • Automatic platform detection
+#   • Interactive resolution picker (default cap: 720p)
+#   • Uniform kebab-case filenames with sequential numbering
+#   • Optional transcript/subtitle download (-t)
+#   • Optional audio-only extraction (-a)
+#   • Playlist support (-p)
+#
+# Dependencies: yt-dlp, ffmpeg  (brew install yt-dlp ffmpeg)
+#
+# Usage: download [OPTIONS] <URL>
+#
+# Options:
+#   -a, --audio-only     Extract audio only (MP3, best quality)
+#   -q, --quality <res>  Skip picker and force a resolution: best, 1080, 720, 480, 360
+#   -f, --format <ext>   Container format: mp4 (default), mkv, webm
+#   -s, --start <time>   Trim: start time (e.g. 00:01:30 or 90). Default: beginning
+#   -e, --end   <time>   Trim: end time   (e.g. 00:03:00 or 180). Default: end of video
+#   -t, --transcript     Download subtitles/transcript alongside video
+#   -p, --playlist       Download entire playlist (default: single video only)
+#   -v, --verbose        Pass verbose flag through to yt-dlp
+#   -h, --help           Show this help and exit
+#
+# Output: ./downloads/NN-kebab-title-YYYYMMDD.ext
+# =============================================================================
+
+set -euo pipefail
+
+# ── Colour palette ────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+
+# ── Logging helpers ───────────────────────────────────────────────────────────
+# Each helper prefixes output with a coloured symbol so log levels are visually distinct.
+step()    { echo -e "\n${BOLD}${BLUE}[${1}/${2}]${NC} ${BOLD}${3}${NC}"; }   # step N/TOTAL label
+info()    { echo -e "  ${CYAN}→${NC}  $*"; }
+success() { echo -e "  ${GREEN}✓${NC}  $*"; }
+warn()    { echo -e "  ${YELLOW}⚠${NC}  $*" >&2; }
+error()   { echo -e "  ${RED}✗${NC}  $*" >&2; }
+dim()     { echo -e "  ${DIM}$*${NC}"; }
+die()     { error "$*"; exit 1; }
+
+# ── Resolve the directory this script lives in (even through symlinks) ────────
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
+
+# ── Fixed output directory: <script-dir>/downloads/ ──────────────────────────
+OUTPUT_DIR="${SCRIPT_DIR}/downloads"
+
+# ── Default option values ─────────────────────────────────────────────────────
+AUDIO_ONLY=false   # -a : extract audio as MP3 instead of keeping video
+QUALITY="720"      # -q : default 720p; falls back to next highest available
+QUALITY_EXPLICIT=false  # true when -q was passed explicitly
+FORMAT="mp4"       # -f : output container (mp4 / mkv / webm)
+START_TIME=""      # -s : trim start time (HH:MM:SS, MM:SS, or seconds); empty = beginning
+END_TIME=""        # -e : trim end time   (HH:MM:SS, MM:SS, or seconds); empty = end of video
+TRANSCRIPT=false   # -t : write subtitle files alongside the video
+PLAYLIST=false     # -p : download full playlist instead of single item
+VERBOSE=false      # -v : forward --verbose to yt-dlp
+URL=""             # positional: the media URL
+
+# ── Usage / help ──────────────────────────────────────────────────────────────
+usage() {
+  # Print every line from the top block-comment that starts with '# '
+  grep '^#' "$0" | grep -v '^#!/' | sed 's/^# \?//'
+  exit 0
+}
+
+# ── CLI argument parsing ──────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -a|--audio-only)  AUDIO_ONLY=true ;;
+    -t|--transcript)  TRANSCRIPT=true ;;
+    -p|--playlist)    PLAYLIST=true ;;
+    -v|--verbose)     VERBOSE=true ;;
+    -h|--help)        usage ;;
+    -q|--quality)     QUALITY="${2:?'--quality requires a value (best|1080|720|480|360)'}"; QUALITY_EXPLICIT=true; shift ;;
+    -f|--format)      FORMAT="${2:?'--format requires a value (mp4|mkv|webm)'}"; shift ;;
+    -s|--start)       START_TIME="${2:?'--start requires a time value (e.g. 00:01:30 or 90)'}"; shift ;;
+    -e|--end)         END_TIME="${2:?'--end requires a time value (e.g. 00:03:00 or 180)'}"; shift ;;
+    -*)               die "Unknown option: $1  (run with --help for usage)" ;;
+    *)                URL="$1" ;;
+  esac
+  shift
+done
+
+[[ -z "$URL" ]] && { error "No URL provided."; echo; usage; }
+
+# ── Dependency check ──────────────────────────────────────────────────────────
+# Both yt-dlp and ffmpeg are required: yt-dlp downloads, ffmpeg merges streams.
+check_deps() {
+  local missing=()
+  command -v yt-dlp  &>/dev/null || missing+=("yt-dlp")
+  command -v ffmpeg  &>/dev/null || missing+=("ffmpeg")
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    error "Missing required tools: ${missing[*]}"
+    if command -v brew &>/dev/null; then
+      echo -e "\n  Install with Homebrew:"
+      for tool in "${missing[@]}"; do
+        echo -e "    ${CYAN}brew install ${tool}${NC}"
+      done
+    else
+      echo -e "\n  ${CYAN}pip install yt-dlp${NC}  |  ${CYAN}https://ffmpeg.org/download.html${NC}"
+    fi
+    exit 1
+  fi
+}
+
+# ── Platform detection ────────────────────────────────────────────────────────
+# Returns a human-readable platform name used in the header display.
+detect_platform() {
+  local url="$1"
+  case "$url" in
+    *youtube.com/*|*youtu.be/*)           echo "YouTube" ;;
+    *twitter.com/*|*x.com/*|*t.co/*)     echo "X (Twitter)" ;;
+    *instagram.com/*)                     echo "Instagram" ;;
+    *tiktok.com/*)                        echo "TikTok" ;;
+    *reddit.com/*|*redd.it/*)            echo "Reddit" ;;
+    *vimeo.com/*)                         echo "Vimeo" ;;
+    *dailymotion.com/*)                   echo "Dailymotion" ;;
+    *twitch.tv/*)                         echo "Twitch" ;;
+    *facebook.com/*|*fb.watch/*)         echo "Facebook" ;;
+    *soundcloud.com/*)                    echo "SoundCloud" ;;
+    *bilibili.com/*)                      echo "Bilibili" ;;
+    *)                                    echo "Unknown" ;;
+  esac
+}
+
+# ── Kebab-case title converter ────────────────────────────────────────────────
+# Lowercases, replaces any non-alphanumeric run with a single hyphen,
+# trims leading/trailing hyphens, and caps at 60 characters.
+to_kebab() {
+  echo "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sed 's/[^a-z0-9]/-/g' \
+    | sed 's/-\{2,\}/-/g' \
+    | sed 's/^-//;s/-$//' \
+    | cut -c1-60 \
+    | sed 's/-$//'
+}
+
+# ── Sequential file counter ───────────────────────────────────────────────────
+# Counts visible (non-hidden) files already in the output dir so every new
+# download gets a unique, incrementing two-digit prefix.
+next_seq() {
+  local count
+  count=$(find "${OUTPUT_DIR}" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l | tr -d ' ')
+  printf "%02d" $((count + 1))
+}
+
+# ── Interactive resolution picker ─────────────────────────────────────────────
+# Queries the available formats for the URL, extracts unique heights, presents
+# a numbered menu to the user, and echoes the chosen resolution string.
+# Falls back to "720" (the default cap) if stdin is not a terminal (e.g. piped).
+pick_resolution() {
+  local url="$1"
+  local no_playlist_flag=("--no-playlist")
+  [[ "$PLAYLIST" == true ]] && no_playlist_flag=()
+
+  info "Querying available resolutions..."
+
+  # Fetch format list with a 15-second timeout to avoid hanging on slow/rate-limited URLs.
+  # Uses a background process + poll loop for portability (macOS lacks GNU timeout).
+  local raw_formats="" _tmp_file
+  _tmp_file=$(mktemp)
+  yt-dlp --list-formats --no-warnings "${no_playlist_flag[@]}" "$url" >"$_tmp_file" 2>&1 &
+  local _yt_pid=$! _i=0
+  while (( _i < 15 )) && kill -0 "$_yt_pid" 2>/dev/null; do
+    sleep 1; (( _i++ ))
+  done
+  if kill -0 "$_yt_pid" 2>/dev/null; then
+    kill "$_yt_pid" 2>/dev/null; wait "$_yt_pid" 2>/dev/null
+    rm -f "$_tmp_file"
+    warn "Resolution query timed out — defaulting to 720p"
+    echo "720"; return
+  fi
+  raw_formats=$(cat "$_tmp_file")
+  rm -f "$_tmp_file"
+
+  # Extract unique heights from lines like "... 1920x1080 ..." keeping only
+  # the height part, then sort numerically descending, deduplicate.
+  local heights
+  heights=$(echo "$raw_formats" \
+    | grep -oE '[0-9]+x[0-9]+' \
+    | awk -F'x' '{print $2}' \
+    | sort -rn \
+    | uniq \
+    | grep -v '^0$') || true
+
+  # Build an array of sensible cap points intersected with what's available
+  local options=()
+  for h in 2160 1440 1080 720 480 360 240; do
+    if echo "$heights" | grep -q "^${h}$"; then
+      options+=("${h}p")
+    fi
+  done
+
+  # Always offer "best" (no cap) and "audio only" at the end
+  options+=("best (no cap)" "audio only (MP3)")
+
+  # Default selection index = 720p if available, otherwise first option
+  local default_idx=0
+  for i in "${!options[@]}"; do
+    [[ "${options[$i]}" == "720p" ]] && { default_idx=$i; break; }
+  done
+
+  # Non-interactive fallback (e.g. piped input)
+  if [[ ! -t 0 ]]; then
+    echo "720"
+    return
+  fi
+
+  echo -e "\n  ${BOLD}Available resolutions:${NC}"
+  for i in "${!options[@]}"; do
+    local marker="  "
+    [[ $i -eq $default_idx ]] && marker="${GREEN}▶${NC} "
+    printf "    %b[%d] %s\n" "$marker" "$((i + 1))" "${options[$i]}"
+  done
+  echo
+  printf "  Select [1-%d] (default %d — %s): " "${#options[@]}" "$((default_idx + 1))" "${options[$default_idx]}"
+
+  local choice
+  read -r choice </dev/tty
+  # Use default if user just pressed Enter
+  [[ -z "$choice" ]] && choice=$((default_idx + 1))
+
+  # Validate range
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#options[@]} )); then
+    warn "Invalid choice, using default: ${options[$default_idx]}"
+    choice=$((default_idx + 1))
+  fi
+
+  local selected="${options[$((choice - 1))]}"
+  success "Selected: ${selected}"
+
+  case "$selected" in
+    "best (no cap)")    echo "best" ;;
+    "audio only (MP3)") echo "audio" ;;
+    *p)                 echo "${selected%p}" ;;   # strip trailing 'p'
+  esac
+}
+
+# ── yt-dlp format selector string ────────────────────────────────────────────
+# Translates a resolution string (or "best" / "audio") into a yt-dlp -f value.
+# Prefers mp4+m4a native streams to avoid unnecessary transcoding.
+build_format_string() {
+  local res="$1"
+
+  if [[ "$res" == "audio" ]]; then
+    echo "bestaudio/best"
+    return
+  fi
+
+  case "$res" in
+    best) echo "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best" ;;
+    # Portrait videos (e.g. 720x1280) have width as the quality dimension, not height.
+    # Try portrait-specific selector first (width<=res AND height>res), then landscape
+    # (height<=res AND width>res), then relaxed fallbacks, and finally bare /best.
+    *)    echo "bestvideo[width<=${res}][height>${res}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${res}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[width<=${res}][height>${res}]+bestaudio/bestvideo[height<=${res}]+bestaudio/best[width<=${res}]/best[height<=${res}]/best" ;;
+  esac
+}
+
+# ── Base yt-dlp argument builder ──────────────────────────────────────────────
+# Populates the global YTDLP_ARGS array with flags shared by all download modes.
+# Using a global array avoids serialising/deserialising args through a string,
+# which breaks format selectors that contain '<' and '>' characters.
+# Note: --output and --no-playlist / --playlist are added by callers.
+YTDLP_ARGS=()
+
+build_base_args() {
+  local res="$1"
+  local fmt_string
+  fmt_string=$(build_format_string "$res")
+
+  YTDLP_ARGS=(
+    --format "$fmt_string"
+    --no-warnings
+    --progress
+  )
+
+  # Audio extraction mode: pull out the best audio track and encode to MP3
+  if [[ "$res" == "audio" || "$AUDIO_ONLY" == true ]]; then
+    YTDLP_ARGS+=(--extract-audio --audio-format mp3 --audio-quality 0)
+  else
+    YTDLP_ARGS+=(--merge-output-format "$FORMAT")
+  fi
+
+  # Transcript / subtitles: prefer manually written, fall back to auto-generated
+  if [[ "$TRANSCRIPT" == true ]]; then
+    YTDLP_ARGS+=(
+      --write-subs
+      --write-auto-subs
+      --sub-langs "en.*,en"
+      --convert-subs srt
+    )
+  fi
+
+  # Trim: --download-sections tells yt-dlp to only fetch the specified range.
+  # --force-keyframes-at-cuts ensures ffmpeg cuts exactly at the requested times
+  # rather than snapping to the nearest keyframe (avoids a few seconds of drift).
+  if [[ -n "$START_TIME" || -n "$END_TIME" ]]; then
+    local start="${START_TIME:-0}"
+    local end="${END_TIME:-inf}"
+    YTDLP_ARGS+=(--download-sections "*${start}-${end}" --force-keyframes-at-cuts)
+  fi
+
+  # Platform-specific: increase retries for sites that rate-limit or need warmup
+  local platform
+  platform=$(detect_platform "$URL")
+  case "$platform" in
+    "X (Twitter)"|"Instagram"|"TikTok") YTDLP_ARGS+=(--extractor-retries 3) ;;
+  esac
+
+  if [[ "$VERBOSE" == true ]]; then YTDLP_ARGS+=(--verbose); fi
+}
+
+# ── Single-video download ─────────────────────────────────────────────────────
+# Two-pass strategy:
+#   Pass 1 — fetch title + upload_date with --skip-download (fast metadata only)
+#   Pass 2 — actual download using the pre-computed kebab filename
+download_single() {
+  local res="$1"
+
+  step 2 4 "Fetching metadata"
+  local meta
+  meta=$(yt-dlp \
+    --skip-download \
+    --no-playlist \
+    --no-warnings \
+    --print "%(title)s	%(upload_date)s" \
+    "$URL" 2>/dev/null) || die "Failed to fetch metadata. Run with -v for details."
+
+  local title upload_date
+  title=$(printf '%s' "$meta" | cut -f1)
+  upload_date=$(printf '%s' "$meta" | cut -f2)
+  [[ "$upload_date" == "NA" || -z "$upload_date" ]] && upload_date=$(date +%Y%m%d)
+
+  local kebab seq stem
+  kebab=$(to_kebab "$title")
+  seq=$(next_seq)
+  stem="${seq}-${kebab}-${upload_date}"
+
+  info "Title    : ${title}"
+  info "Filename : ${stem}.${FORMAT}"
+
+  step 3 4 "Downloading"
+  dim "Output → downloads/${stem}.${FORMAT}"
+
+  # %(ext)s is a yt-dlp placeholder filled with the real extension post-merge
+  local output_path="${OUTPUT_DIR}/${stem}.%(ext)s"
+  mkdir -p "${OUTPUT_DIR}"
+
+  build_base_args "$res"
+
+  if yt-dlp "${YTDLP_ARGS[@]}" --no-playlist --output "$output_path" "$URL"; then
+    step 4 4 "Done"
+    success "Saved: downloads/${stem}.${FORMAT}"
+    if [[ "$TRANSCRIPT" == true ]]; then info "Subtitle files written alongside video (if available)"; fi
+  else
+    die "Download failed. Run with -v for details."
+  fi
+}
+
+# ── Playlist download ─────────────────────────────────────────────────────────
+# Downloads all items to temporary filenames that embed the metadata needed for
+# renaming, then post-processes each file into the standard kebab format.
+#
+# Temp pattern: .tmp-INDEX-DATE-TITLE.ext
+#   INDEX — zero-padded playlist position (yt-dlp: %(playlist_index)05d)
+#   DATE  — upload date YYYYMMDD (yt-dlp: %(upload_date)s) or "NA"
+#   TITLE — yt-dlp's sanitised title (safe for filenames)
+download_playlist() {
+  local res="$1"
+
+  mkdir -p "${OUTPUT_DIR}"
+
+  local tmp_template="${OUTPUT_DIR}/.tmp-%(playlist_index)05d-%(upload_date)s-%(title)s.%(ext)s"
+
+  step 2 3 "Downloading playlist"
+
+  build_base_args "$res"
+
+  if ! yt-dlp "${YTDLP_ARGS[@]}" --output "$tmp_template" "$URL"; then
+    die "Download failed. Run with -v for details."
+  fi
+
+  step 3 3 "Renaming files"
+
+  local renamed=0
+  while IFS= read -r -d '' tmpfile; do
+    local basename="${tmpfile##*/}"
+    local ext="${basename##*.}"
+    local stem="${basename%.*}"          # .tmp-00001-20260310-My Title
+
+    local inner="${stem#.tmp-}"         # 00001-20260310-My Title
+    local index date_part title_raw
+
+    index=$(echo "$inner"   | grep -oE '^[0-9]+')
+    local rest="${inner#${index}-}"     # 20260310-My Title (or NA-My Title)
+    date_part=$(echo "$rest" | grep -oE '^([0-9]{8}|NA)')
+    title_raw="${rest#${date_part}-}"
+    [[ "$date_part" == "NA" || -z "$date_part" ]] && date_part=$(date +%Y%m%d)
+
+    local kebab new_name
+    kebab=$(to_kebab "$title_raw")
+    new_name="$(printf '%02d' "$((10#$index))")-${kebab}-${date_part}.${ext}"
+
+    mv "$tmpfile" "${OUTPUT_DIR}/${new_name}"
+    success "Saved: downloads/${new_name}"
+    renamed=$((renamed + 1))
+  done < <(find "${OUTPUT_DIR}" -maxdepth 1 -name '.tmp-*' -print0 | sort -z)
+
+  echo
+  success "${renamed} file(s) downloaded to downloads/"
+}
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+main() {
+  local platform
+  platform=$(detect_platform "$URL")
+
+  # ── Header ──
+  echo
+  echo -e "${BOLD}Media Downloader${NC}"
+  echo -e "  ${DIM}Platform :${NC} ${CYAN}${platform}${NC}"
+  echo -e "  ${DIM}URL      :${NC} ${URL}"
+  echo -e "  ${DIM}Output   :${NC} downloads/"
+  [[ "$TRANSCRIPT" == true ]] && echo -e "  ${DIM}Subtitles:${NC} enabled"
+  [[ "$PLAYLIST"   == true ]] && echo -e "  ${DIM}Mode     :${NC} playlist"
+  if [[ -n "$START_TIME" || -n "$END_TIME" ]]; then
+    echo -e "  ${DIM}Trim     :${NC} ${START_TIME:-0} → ${END_TIME:-end}"
+  fi
+
+  check_deps
+
+  # Platform-specific warnings
+  case "$platform" in
+    "Instagram") warn "Instagram may require authentication — if it fails try: yt-dlp --cookies-from-browser chrome <URL>" ;;
+  esac
+
+  # ── Step 1: Resolution selection ──
+  local res
+  if [[ "$AUDIO_ONLY" == true ]]; then
+    echo -e "  ${DIM}Mode     :${NC} audio only (MP3)"
+    res="audio"
+    step 1 4 "Resolution"
+    info "Audio-only mode — skipping video resolution picker"
+  else
+    case "$QUALITY" in
+      best|1080|720|480|360) res="$QUALITY" ;;
+      *) die "Invalid quality '${QUALITY}'. Use: best, 1080, 720, 480, 360" ;;
+    esac
+    step 1 4 "Resolution"
+    if [[ "$QUALITY_EXPLICIT" == true ]]; then
+      info "Forced to ${res}p (via -q)"
+    elif [[ "$res" == "best" ]]; then
+      info "Best available quality"
+    else
+      info "${res}p (default; falls back to next highest if unavailable)"
+    fi
+  fi
+
+  # ── Steps 2–4: Download ──
+  if [[ "$PLAYLIST" == true ]]; then
+    download_playlist "$res"
+  else
+    download_single "$res"
+  fi
+}
+
+main
