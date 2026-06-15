@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# download — Smart media downloader for YouTube, X/Twitter, and 1000+ sites.
+# download — Smart media downloader for YouTube, X/Twitter, SharePoint, and 1000+ sites.
 #
 # Wraps yt-dlp to provide a friendly interface with:
 #   • Automatic platform detection
 #   • Interactive resolution picker (default cap: 720p)
 #   • Uniform kebab-case filenames with sequential numbering
-#   • Optional transcript/subtitle download (-t)
+#   • Optional transcript/subtitle download (-t) — incl. SharePoint/Stream transcripts
 #   • Optional audio-only extraction (-a)
 #   • Playlist support (-p)
+#   • Cookie-based authentication for private content (-c <browser>)
 #
 # Dependencies: yt-dlp, ffmpeg  (brew install yt-dlp ffmpeg)
+#   Also python3 + curl (standard on macOS) — only for SharePoint/Stream transcripts.
 #
 # Usage: download [OPTIONS] <URL>
 #
@@ -22,6 +24,9 @@
 #   -e, --end   <time>   Trim: end time   (e.g. 00:03:00 or 180). Default: end of video
 #   -t, --transcript     Download subtitles/transcript alongside video
 #   -p, --playlist       Download entire playlist (default: single video only)
+#   -c, --cookies <browser>  Authenticate using a browser's cookies (chrome, safari,
+#                            edge, firefox, brave...). Required for private SharePoint/
+#                            OneDrive/Stream videos and any login-gated content.
 #   -v, --verbose        Pass verbose flag through to yt-dlp
 #   -h, --help           Show this help and exit
 #
@@ -59,13 +64,16 @@ START_TIME=""      # -s : trim start time (HH:MM:SS, MM:SS, or seconds); empty =
 END_TIME=""        # -e : trim end time   (HH:MM:SS, MM:SS, or seconds); empty = end of video
 TRANSCRIPT=false   # -t : write subtitle files alongside the video
 PLAYLIST=false     # -p : download full playlist instead of single item
+COOKIES_BROWSER="" # -c : browser name to pull auth cookies from (empty = no auth)
 VERBOSE=false      # -v : forward --verbose to yt-dlp
 URL=""             # positional: the media URL
 
 # ── Usage / help ──────────────────────────────────────────────────────────────
 usage() {
-  # Print every line from the top block-comment that starts with '# '
-  grep '^#' "$0" | grep -v '^#!/' | sed 's/^# \?//'
+  # Print only the top block-comment: skip the shebang, then emit comment lines
+  # until the first non-comment line (the blank line before `set -euo pipefail`),
+  # so the rest of the script's section comments don't leak into the help text.
+  awk 'NR==1 && /^#!/ {next} /^#/ {sub(/^# ?/,""); print; next} {exit}' "$0"
   exit 0
 }
 
@@ -79,6 +87,8 @@ while [[ $# -gt 0 ]]; do
     -h|--help)        usage ;;
     -q|--quality)     QUALITY="${2:?'--quality requires a value (best|1080|720|480|360)'}"; QUALITY_EXPLICIT=true; shift ;;
     -f|--format)      FORMAT="${2:?'--format requires a value (mp4|mkv|webm)'}"; shift ;;
+    -c|--cookies|--cookies-from-browser)
+                      COOKIES_BROWSER="${2:?'--cookies requires a browser name (chrome|safari|edge|firefox|brave)'}"; shift ;;
     -s|--start)       START_TIME="${2:?'--start requires a time value (e.g. 00:01:30 or 90)'}"; shift ;;
     -e|--end)         END_TIME="${2:?'--end requires a time value (e.g. 00:03:00 or 180)'}"; shift ;;
     -*)               die "Unknown option: $1  (run with --help for usage)" ;;
@@ -110,6 +120,21 @@ check_deps() {
   fi
 }
 
+# ── Authentication cookies ────────────────────────────────────────────────────
+# When -c/--cookies <browser> is given, every yt-dlp invocation receives
+# --cookies-from-browser <browser> so private/login-gated content (SharePoint,
+# OneDrive, Microsoft Stream, etc.) can be fetched as the signed-in user.
+# Populated once in main(); referenced by all yt-dlp calls.
+COOKIE_ARGS=()
+
+build_cookie_args() {
+  if [[ -n "$COOKIES_BROWSER" ]]; then
+    COOKIE_ARGS=(--cookies-from-browser "$COOKIES_BROWSER")
+  else
+    COOKIE_ARGS=()
+  fi
+}
+
 # ── Platform detection ────────────────────────────────────────────────────────
 # Returns a human-readable platform name used in the header display.
 detect_platform() {
@@ -126,6 +151,9 @@ detect_platform() {
     *facebook.com/*|*fb.watch/*)         echo "Facebook" ;;
     *soundcloud.com/*)                    echo "SoundCloud" ;;
     *bilibili.com/*)                      echo "Bilibili" ;;
+    *sharepoint.com/*stream.aspx*|*web.microsoftstream.com/*) echo "Microsoft Stream" ;;
+    *-my.sharepoint.com/*|*1drv.ms/*|*onedrive.live.com/*) echo "OneDrive" ;;
+    *sharepoint.com/*)                    echo "SharePoint" ;;
     *)                                    echo "Unknown" ;;
   esac
 }
@@ -167,7 +195,7 @@ pick_resolution() {
   # Uses a background process + poll loop for portability (macOS lacks GNU timeout).
   local raw_formats="" _tmp_file
   _tmp_file=$(mktemp)
-  yt-dlp --list-formats --no-warnings "${no_playlist_flag[@]}" "$url" >"$_tmp_file" 2>&1 &
+  yt-dlp --list-formats --no-warnings "${COOKIE_ARGS[@]}" "${no_playlist_flag[@]}" "$url" >"$_tmp_file" 2>&1 &
   local _yt_pid=$! _i=0
   while (( _i < 15 )) && kill -0 "$_yt_pid" 2>/dev/null; do
     sleep 1; (( _i++ ))
@@ -249,11 +277,29 @@ pick_resolution() {
 # Prefers mp4+m4a native streams to avoid unnecessary transcoding.
 build_format_string() {
   local res="$1"
+  local platform="${2:-}"
 
   if [[ "$res" == "audio" ]]; then
     echo "bestaudio/best"
     return
   fi
+
+  # SharePoint / OneDrive / Microsoft Stream expose a progressive "source"
+  # format that frequently returns a truncated HTML error page instead of the
+  # video. Prefer the HLS/DASH video+audio streams and keep "source" only as a
+  # last resort so the script never silently saves a broken file.
+  case "$platform" in
+    "SharePoint"|"OneDrive"|"Microsoft Stream")
+      # Use video-ONLY "bestvideo" (not "bestvideo*"): the "*" variant lets the
+      # muxed "source" format qualify as best video and wins, defeating the point.
+      if [[ "$res" == "best" ]]; then
+        echo "bestvideo+bestaudio/best[format_id!=source]/best"
+      else
+        echo "bestvideo[height<=${res}]+bestaudio/bestvideo+bestaudio/best[height<=${res}][format_id!=source]/best[format_id!=source]/best"
+      fi
+      return
+      ;;
+  esac
 
   case "$res" in
     best) echo "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best" ;;
@@ -273,13 +319,16 @@ YTDLP_ARGS=()
 
 build_base_args() {
   local res="$1"
+  local platform
+  platform=$(detect_platform "$URL")
   local fmt_string
-  fmt_string=$(build_format_string "$res")
+  fmt_string=$(build_format_string "$res" "$platform")
 
   YTDLP_ARGS=(
     --format "$fmt_string"
     --no-warnings
     --progress
+    "${COOKIE_ARGS[@]}"
   )
 
   # Audio extraction mode: pull out the best audio track and encode to MP3
@@ -289,14 +338,19 @@ build_base_args() {
     YTDLP_ARGS+=(--merge-output-format "$FORMAT")
   fi
 
-  # Transcript / subtitles: prefer manually written, fall back to auto-generated
+  # Transcript / subtitles: prefer manually written, fall back to auto-generated.
+  # Skipped for SharePoint-family platforms — yt-dlp exposes no subtitles there;
+  # the transcript is fetched separately via extract_sharepoint_transcript().
   if [[ "$TRANSCRIPT" == true ]]; then
-    YTDLP_ARGS+=(
-      --write-subs
-      --write-auto-subs
-      --sub-langs "en.*,en"
-      --convert-subs srt
-    )
+    case "$platform" in
+      "SharePoint"|"OneDrive"|"Microsoft Stream") ;;
+      *) YTDLP_ARGS+=(
+           --write-subs
+           --write-auto-subs
+           --sub-langs "en.*,en"
+           --convert-subs srt
+         ) ;;
+    esac
   fi
 
   # Trim: --download-sections tells yt-dlp to only fetch the specified range.
@@ -309,13 +363,119 @@ build_base_args() {
   fi
 
   # Platform-specific: increase retries for sites that rate-limit or need warmup
-  local platform
-  platform=$(detect_platform "$URL")
   case "$platform" in
     "X (Twitter)"|"Instagram"|"TikTok") YTDLP_ARGS+=(--extractor-retries 3) ;;
   esac
 
   if [[ "$VERBOSE" == true ]]; then YTDLP_ARGS+=(--verbose); fi
+}
+
+# ── SharePoint / Stream transcript extraction ─────────────────────────────────
+# yt-dlp exposes no subtitles for Stream-on-SharePoint videos — the transcript
+# lives behind SharePoint's media API, not in the video manifest. This fetches it:
+#   1. export the browser cookie jar (curl-compatible Netscape format)
+#   2. scrape driveId + itemId from the stream.aspx page
+#   3. GET {site}/_api/v2.1/drives/{drive}/items/{item}/media/transcripts (cookies)
+#   4. download each transcript's pre-signed temporaryDownloadUrl (WebVTT)
+# Writes <stem>[.<lang>].vtt (native) and <stem>[.<lang>].txt (plain, deduped).
+# Requires python3 + curl (both standard on macOS) and -c <browser> for auth.
+extract_sharepoint_transcript() {
+  local url="$1" stem="$2"
+
+  if [[ -z "$COOKIES_BROWSER" ]]; then
+    warn "Transcript needs authentication — re-run with -c <browser> (e.g. -c chrome)"
+    return 1
+  fi
+  command -v python3 &>/dev/null || { warn "python3 required for transcript extraction — skipping"; return 1; }
+  command -v curl    &>/dev/null || { warn "curl required for transcript extraction — skipping"; return 1; }
+
+  # Export cookies to a Netscape jar so curl (inside the helper) can authenticate.
+  # yt-dlp's --cookies path must NOT pre-exist (it tries to load an existing file
+  # first, and an empty file fails its Netscape-format check), so use a fresh path
+  # inside a temp dir rather than mktemp (which creates the file).
+  local tmpdir jar; tmpdir=$(mktemp -d); jar="${tmpdir}/cookies.txt"
+  if ! yt-dlp --cookies-from-browser "$COOKIES_BROWSER" --cookies "$jar" \
+        --skip-download --no-warnings "$url" &>/dev/null; then
+    warn "Could not export ${COOKIES_BROWSER} cookies for transcript download"
+    rm -rf "$tmpdir"; return 1
+  fi
+
+  local out rc
+  out=$(python3 - "$url" "$jar" "${OUTPUT_DIR}/${stem}" <<'PYEOF'
+import sys, re, json, subprocess
+UA = "Mozilla/5.0"
+
+def fetch(jar_path, url):
+    # curl uses the macOS system trust store, sidestepping Python's missing CA bundle.
+    out = subprocess.run(
+        ["curl", "-sS", "-A", UA, "-b", jar_path, "-H", "Accept: */*", "--fail", url],
+        capture_output=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl failed ({out.returncode}): {out.stderr.decode('utf-8','replace')[:200]}")
+    return out.stdout.decode("utf-8", "replace")
+
+def vtt_to_text(vtt):
+    out, prev = [], None
+    for line in vtt.lstrip("﻿").splitlines():
+        s = line.strip().lstrip("﻿")
+        if not s or s == "WEBVTT" or s.startswith("NOTE"):
+            continue
+        if "-->" in s:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F\-]+/\d+-\d+", s) or re.fullmatch(r"\d+", s):
+            continue
+        if s != prev:
+            out.append(s); prev = s
+    return "\n".join(out) + "\n"
+
+def main():
+    url, jar_path, stem = sys.argv[1], sys.argv[2], sys.argv[3]
+    m = (re.match(r"(https://[^/]+/personal/[^/]+)", url)
+         or re.match(r"(https://[^/]+/sites/[^/]+)", url)
+         or re.match(r"(https://[^/]+)", url))
+    site = m.group(1)
+    page = fetch(jar_path, url)
+    dm = re.search(r"/drives/(b![A-Za-z0-9_\-]+)/items/([A-Za-z0-9]+)/", page)
+    if not dm:
+        print("ERROR: could not locate driveId/itemId in stream page", file=sys.stderr); return 2
+    drive, item = dm.group(1), dm.group(2)
+    api = f"{site}/_api/v2.1/drives/{drive}/items/{item}/media/transcripts"
+    items = json.loads(fetch(jar_path, api)).get("value", [])
+    if not items:
+        print("ERROR: no transcripts available for this video", file=sys.stderr); return 3
+    multi = len(items) > 1
+    saved = []
+    for t in items:
+        lang = (t.get("languageTag") or "").strip()
+        suffix = f".{lang}" if (multi and lang) else ""
+        dl = t.get("temporaryDownloadUrl")
+        if not dl:
+            continue
+        vtt = fetch(jar_path, dl)
+        with open(f"{stem}{suffix}.vtt", "w", encoding="utf-8") as f: f.write(vtt)
+        with open(f"{stem}{suffix}.txt", "w", encoding="utf-8") as f: f.write(vtt_to_text(vtt))
+        saved += [f"{stem}{suffix}.vtt", f"{stem}{suffix}.txt"]
+    for p in saved:
+        print(p)
+    return 0 if saved else 4
+
+try:
+    sys.exit(main())
+except Exception as e:
+    print(f"ERROR: {e}", file=sys.stderr); sys.exit(5)
+PYEOF
+  )
+  rc=$?
+  rm -rf "$tmpdir"
+
+  if [[ $rc -eq 0 && -n "$out" ]]; then
+    while IFS= read -r f; do
+      [[ -n "$f" ]] && success "Transcript: downloads/${f##*/}"
+    done <<< "$out"
+  else
+    warn "Transcript extraction failed (no transcript found, or auth/network error)"
+    return 1
+  fi
 }
 
 # ── Single-video download ─────────────────────────────────────────────────────
@@ -331,6 +491,7 @@ download_single() {
     --skip-download \
     --no-playlist \
     --no-warnings \
+    "${COOKIE_ARGS[@]}" \
     --print "%(title)s	%(upload_date)s" \
     "$URL" 2>/dev/null) || die "Failed to fetch metadata. Run with -v for details."
 
@@ -359,7 +520,15 @@ download_single() {
   if yt-dlp "${YTDLP_ARGS[@]}" --no-playlist --output "$output_path" "$URL"; then
     step 4 4 "Done"
     success "Saved: downloads/${stem}.${FORMAT}"
-    if [[ "$TRANSCRIPT" == true ]]; then info "Subtitle files written alongside video (if available)"; fi
+    if [[ "$TRANSCRIPT" == true ]]; then
+      case "$(detect_platform "$URL")" in
+        "SharePoint"|"OneDrive"|"Microsoft Stream")
+          info "Extracting transcript from SharePoint media API..."
+          extract_sharepoint_transcript "$URL" "$stem" || true ;;
+        *)
+          info "Subtitle files written alongside video (if available)" ;;
+      esac
+    fi
   else
     die "Download failed. Run with -v for details."
   fi
@@ -431,15 +600,30 @@ main() {
   echo -e "  ${DIM}Output   :${NC} downloads/"
   [[ "$TRANSCRIPT" == true ]] && echo -e "  ${DIM}Subtitles:${NC} enabled"
   [[ "$PLAYLIST"   == true ]] && echo -e "  ${DIM}Mode     :${NC} playlist"
+  [[ -n "$COOKIES_BROWSER" ]] && echo -e "  ${DIM}Auth     :${NC} ${COOKIES_BROWSER} cookies"
   if [[ -n "$START_TIME" || -n "$END_TIME" ]]; then
     echo -e "  ${DIM}Trim     :${NC} ${START_TIME:-0} → ${END_TIME:-end}"
   fi
 
   check_deps
 
+  # Build the shared --cookies-from-browser args (empty unless -c was given).
+  build_cookie_args
+
   # Platform-specific warnings
   case "$platform" in
-    "Instagram") warn "Instagram may require authentication — if it fails try: yt-dlp --cookies-from-browser chrome <URL>" ;;
+    "Instagram") warn "Instagram may require authentication — if it fails try: -c chrome" ;;
+    "SharePoint"|"OneDrive"|"Microsoft Stream")
+      # Trimming routes the download through ffmpeg, which can't seek SharePoint's
+      # tokenised stream URL — it produces a corrupt file. Fail fast instead.
+      if [[ -n "$START_TIME" || -n "$END_TIME" ]]; then
+        die "Trimming (-s/-e) isn't supported for ${platform}: its tokenised stream URL can't be seeked by ffmpeg, which yields a corrupt file. Download the full video, then trim locally (e.g. ffmpeg -ss … -to … -i file.mp4)."
+      fi
+      if [[ -z "$COOKIES_BROWSER" ]]; then
+        warn "${platform} videos are usually private — pass -c <browser> to authenticate"
+        warn "e.g. ${BOLD}./download -c chrome '<URL>'${NC}  (using the browser you're signed in with)"
+      fi
+      ;;
   esac
 
   # ── Step 1: Resolution selection ──
